@@ -32,7 +32,14 @@ pub struct C3 {
     pub dialog_step: u8,
     /// last logged hangout after-race step
     pub step: u32,
+    pub prepped: bool,
+    pub started: bool,
+    /// post race menus seen / time the race after the first one was entered (shot 10 s in)
+    pub posts: u32,
+    pub later_at: Option<f32>,
 }
+
+const LATER: [&str; 3] = ["c3_next_race1", "c3_next_race2", "c3_next_race3"];
 
 const POST: [&str; 4] = ["c3_post_race1", "c3_post_race2", "c3_post_race3", "c3_post_race4"];
 const RACE: [&str; 4] = ["c3_race1", "c3_race2", "c3_race3", "c3_race4"];
@@ -49,10 +56,40 @@ fn bodyparts(s: Option<&velocity_physics::vehicle_database::vehicle_database::Ve
 fn summary(gm: &GameManager) -> String {
     let done = gm.event_db.events.iter().filter(|e| e.flags & 2 != 0).count();
     let open = gm.event_db.events.iter().filter(|e| e.flags & 3 == 0).count();
+    let list: Vec<String> = gm
+        .event_db
+        .events
+        .iter()
+        .filter(|e| e.flags & 3 == 0 && e.category == 1)
+        .map(|e| format!("{:08x}(t{} o{})", e.crc, e.tier, e.order))
+        .collect();
     format!(
-        "cash {} prestige {} team {:08x} completed {done} open {open} tiers {:?}",
-        gm.vars.cash, gm.vars.prestige, gm.vars.team, gm.vars.unlocked_tiers
+        "cash {} prestige {} team {:08x} completed {done} open {open} tiers {:?} open ug [{}]",
+        gm.vars.cash, gm.vars.prestige, gm.vars.team, gm.vars.unlocked_tiers, list.join(" ")
     )
+}
+
+/// `SMOKE_C3_SKIP=<n>`: the first n underground tier 1 events (by `order`) count as completed (once, in the hangout),
+/// so the walk starts at event n+1; `SMOKE_C3_EVENTS=<n>` ends the run after n events (default 3).
+pub fn prep(c3: &mut C3, gm: &mut GameManager) {
+    let Some(skip) = std::env::var("SMOKE_C3_SKIP").ok().and_then(|v| v.parse::<u8>().ok()) else { return };
+    if std::mem::replace(&mut c3.prepped, true) {
+        return;
+    }
+    for e in gm.event_db.events.iter_mut().filter(|e| e.category == 1 && (e.tier == 0 || e.tier == 1 && e.order <= skip)) {
+        e.flags = (e.flags | 2) & !1;
+    }
+    let g = &mut *gm;
+    g.event_db.evaluate_unlocks(&g.vars, false);
+    // the event after the skipped ones is open whatever its unlock conditions say
+    for e in g.event_db.events.iter_mut().filter(|e| e.category == 1 && e.tier == 1 && e.order == skip + 1) {
+        e.flags &= !1;
+    }
+    log::info!("smoke-test: career3 skipped the first {skip} events");
+}
+
+fn want_events() -> u32 {
+    std::env::var("SMOKE_C3_EVENTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
 }
 
 /// career messages (from `run`'s reader)
@@ -72,6 +109,65 @@ pub fn on_message(s: &mut Script, m: &CareerMessage, gm: &GameManager, flow: &mu
             let ev = gm.vars.current_event(&gm.event_db).map(|e| (e.crc, e.flags));
             log::info!("smoke-test: career3 back from event {} saved={saved} event {ev:08x?}: {}", s.c3.returned, summary(gm));
             log::info!("smoke-test: career3 garage slot {} {}", gm.vars.garage_slot, bodyparts(gm.vars.garage_setup(gm.vars.garage_slot as usize)));
+            // events that list the one just raced among their required events, with their flags (bit 0 locked, 1 completed)
+            if let Some((crc, _)) = ev {
+                let dep: Vec<String> = gm
+                    .event_db
+                    .events
+                    .iter()
+                    .filter(|e| e.unlock.as_ref().is_some_and(|u| u.event_crcs.contains(&crc)))
+                    .map(|e| format!("{:08x}(cat {} t{} o{} flags {:#x})", e.crc, e.category, e.tier, e.order, e.flags))
+                    .collect();
+                log::info!("smoke-test: career3 events requiring {crc:08x}: [{}]", dep.join(" "));
+                let locked: Vec<String> = gm
+                    .event_db
+                    .events
+                    .iter()
+                    .filter(|e| e.category == 1 && e.tier <= 1 && e.flags & 3 != 0 && e.flags & 2 == 0)
+                    .map(|e| {
+                        let u = e.unlock.as_ref();
+                        format!(
+                            "{:08x}(t{} o{} flags {:#x} prestige {:?} in_tier {:?} events {:?})",
+                            e.crc,
+                            e.tier,
+                            e.order,
+                            e.flags,
+                            u.map(|u| u.prestige),
+                            u.map(|u| u.completed_in_tier),
+                            u.map(|u| u.event_crcs.iter().map(|c| format!("{c:08x}")).collect::<Vec<_>>())
+                        )
+                    })
+                    .collect();
+                log::info!("smoke-test: career3 locked ug t0/1: [{}]", locked.join(" "));
+                // the required events of the locked ones that are not themselves in the list above
+                let req: Vec<String> = gm
+                    .event_db
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        gm.event_db.events.iter().any(|l| {
+                            l.category == 1 && l.tier <= 1 && l.flags & 2 == 0 && l.unlock.as_ref().is_some_and(|u| u.event_crcs.contains(&e.crc))
+                        })
+                    })
+                    .map(|e| {
+                        let u = e.unlock.as_ref();
+                        format!(
+                            "{:08x}(cat {} kind {} t{} o{} flags {:#x} prestige {:?} in_tier {:?} events {:?} races {:?})",
+                            e.crc,
+                            e.category,
+                            e.kind,
+                            e.tier,
+                            e.order,
+                            e.flags,
+                            u.map(|u| u.prestige),
+                            u.map(|u| u.completed_in_tier),
+                            u.map(|u| u.event_crcs.iter().map(|c| format!("{c:08x}")).collect::<Vec<_>>()),
+                            e.races.as_ref().map(|r| r.rounds.len())
+                        )
+                    })
+                    .collect();
+                log::info!("smoke-test: career3 required events: [{}]", req.join(" "));
+            }
         }
         CareerMessage::Loaded { ok, .. } if s.c3.reload == 1 => {
             s.c3.reload = 2;
@@ -92,15 +188,65 @@ pub fn on_message(s: &mut Script, m: &CareerMessage, gm: &GameManager, flow: &mu
 /// `PlayerAIControl` is only read at the race vehicle's reset, before the smoke can set it), again after a restart
 pub fn ai_drive(
     mode: Res<State<velocity_game::EGameMode>>,
-    session: Res<velocity_game::game_mode::race_session::RaceSession>,
+    mut session: ResMut<velocity_game::game_mode::race_session::RaceSession>,
     ai: Option<Res<velocity_ai::plugin::AiState>>,
     mut w: MessageWriter<velocity_game::replays::cameras::replay_camera_manager::PlayerHumanControl>,
+    mut checked: Local<bool>,
+    mut won: Local<bool>,
+    mut progress: ResMut<velocity_game::game_mode::race_session::RaceProgress>,
 ) {
     use velocity_game::game_mode::race_session::ESessionState as S;
+    // SMOKE_C3_FINISH=<s>: the race manager reports the end after s race seconds (walks the cup rounds quickly)
+    if let Some(t) = std::env::var("SMOKE_C3_FINISH").ok().and_then(|v| v.parse::<f32>().ok())
+        && session.state == S::Racing
+        && session.race_time > t
+        && !session.race_finished
+    {
+        log::info!("smoke-test: career3 forcing the race end at {:.1}", session.race_time);
+        session.race_finished = true;
+    }
+    // SMOKE_C3_WIN: the player takes 1st in the finishing order (debug result for the cup walk)
+    if matches!(session.state, S::Countdown | S::Go) {
+        *won = false;
+    }
+    if std::env::var_os("SMOKE_C3_WIN").is_some()
+        && !*won
+        && matches!(session.state, S::Racing | S::Finished)
+        && (session.race_finished || session.state == S::Finished)
+        && let Some(w) = ai.as_ref().and_then(|a| a.world.as_ref())
+        && let Some(i) = w.race.race_order.iter().position(|r| matches!(r, velocity_ai::ai::vs_ai_race_vehicle::VehicleRef::Player(0)))
+        && i < progress.order.len()
+    {
+        *won = true;
+        let o = progress.order.remove(i);
+        progress.order.insert(0, o);
+        if i < progress.order_ids.len() {
+            let id = progress.order_ids.remove(i);
+            progress.order_ids.insert(0, id);
+        }
+        progress.player_position = 1;
+        log::info!("smoke-test: career3 player forced to 1st (was place {}), order {:?}", i + 1, progress.order);
+    }
     if *mode.get() != velocity_game::EGameMode::InGame || !matches!(session.state, S::Countdown | S::Go | S::Racing) {
         return;
     }
     let human = ai.as_ref().and_then(|a| a.world.as_ref()).and_then(|w| w.race.players.first()).is_some_and(|p| p.human_control);
+    // every race of the walk (also a cup's later rounds): the ai world exists with a route, the countdown ran, the
+    // player car is moving and counts laps
+    if session.state != S::Racing {
+        *checked = false;
+    } else if !*checked && session.race_time > 12.0 {
+        *checked = true;
+        let world = ai.as_ref().and_then(|a| a.world.as_ref());
+        let sections = world.map_or(0, |w| w.world.race_sections().len());
+        let p = world.and_then(|w| w.race.players.first());
+        let (speed, lap, dist) = p.map_or((0.0, 0, 0.0), |p| (p.base.speed, p.lap, p.race_distance));
+        let ok = sections > 0 && p.is_some() && speed > 1.0 && session.started;
+        log::info!("smoke-test: career3 race check ok={ok}: route sections {sections}, player speed {speed:.1} lap {lap} dist {dist:.0}, started {}", session.started);
+        if !ok {
+            log::error!("smoke-test: career3 race check FAILED (no route / player not racing)");
+        }
+    }
     if human {
         w.write(velocity_game::replays::cameras::replay_camera_manager::PlayerHumanControl { player: 0, human: false });
     }
@@ -109,6 +255,14 @@ pub fn ai_drive(
 /// in the race: the current car the race was built from, one shot 8 s in
 pub fn in_race(commands: &mut Commands, s: &mut Script, choice: Option<&velocity_game::game_mode::race_cars::PlayerCarChoice>) {
     s.c3.post_at = None;
+    // a race entered after a post race menu (cup round 2, the final): one shot 10 s in
+    if s.c3.posts > 0 {
+        let now = s.t;
+        let at = *s.c3.later_at.get_or_insert(now);
+        if now - at > 10.0 {
+            shot(commands, s, LATER[(s.c3.posts as usize - 1).min(2)]);
+        }
+    }
     let i = (s.c3.events.max(1) - 1).min(3) as usize;
     if s.race_t.is_some_and(|t| s.t - t > 8.0) && !s.shots.contains(&RACE[i]) {
         log::info!("smoke-test: career3 race {} car {}", i + 1, bodyparts(choice.and_then(|c| c.setup.as_ref())));
@@ -121,6 +275,8 @@ pub fn post_race(commands: &mut Commands, s: &mut Script, ready: bool) {
     let now = s.t;
     if s.c3.post_at.is_none() {
         log::info!("smoke-test: career3 post race at {now:.1}");
+        s.c3.posts += 1;
+        s.c3.later_at = None;
     }
     let at = *s.c3.post_at.get_or_insert(now);
     let i = (s.c3.events.max(1) - 1).min(3) as usize;
@@ -207,7 +363,7 @@ pub fn fe(commands: &mut Commands, s: &mut Script, f: &Frontend, cur: u32, ready
     if f.fe.career.event.is_some() && !p.active || message {
         return true;
     }
-    if s.c3.returned >= 3 {
+    if s.c3.returned >= want_events() {
         if s.done_at.is_none() {
             log::info!("smoke-test: career3 done: {}", summary(gm));
             shot(commands, s, "c3_done");

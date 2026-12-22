@@ -160,6 +160,24 @@ impl GameManager {
 }
 
 impl GameManager {
+    /// The loaders read the race to load from `m_pEvent`'s current race (`RaceSelection` is that, resolved at the
+    /// jump). A race started without a jump (the post race menu's "continue event" = GameManager 0x000BE540 ->
+    /// SetGameMode(1), an event restart) must follow the event: the next cup race / the final, or race 0 after a reset.
+    /// Without it the stale selection reloaded the previous race's folder with the new race's cars.
+    pub fn sync_race_with_event(&mut self) {
+        let Some(r) = self.current_event().and_then(|e| e.current_race()).and_then(|r| r.race) else { return };
+        let (Some(race), Some(sel)) = (self.event_db.races.get(r), self.race.as_mut()) else { return };
+        let Some(track) = self.event_db.tracks.get(race.track) else { return };
+        let up = |p: &str| p.split('\\').filter(|s| !s.is_empty()).map(|s| s.to_ascii_uppercase()).collect::<Vec<_>>();
+        sel.track = up(&track.path).get(1).cloned().unwrap_or_default();
+        sel.race = up(&race.path).get(1).cloned().unwrap_or_default();
+        sel.race_type = race.race_type;
+        sel.track_path = track.path.clone();
+        sel.race_path = race.path.clone();
+        sel.event_race = Some(r);
+        sel.laps_flag = matches!(race.race_type, ERaceType::Sprint | ERaceType::Pursuit | ERaceType::Drag);
+    }
+
     /// GameManager.cpp 0x000BBD30 — SetGameMode: returns the state to switch to (None = no change) and pushes
     /// the side-effect messages.
     pub fn set_game_mode(&mut self, new: u32, out: &mut Vec<GameModeMessage>) -> Option<EGameMode> {
@@ -200,6 +218,7 @@ impl GameManager {
             self.set_game_mode(4, out)
         } else {
             log::info!("Start the next race");
+            self.sync_race_with_event();
             self.set_game_mode(1, out)
         }
     }
@@ -335,6 +354,7 @@ pub fn restart_from_menu(
         if let Some(e) = g.vars.current_event_mut(&mut g.event_db) {
             e.reset(&mut g.rand);
         }
+        g.sync_race_with_event();
     };
     audio.write(AudioCommand::Resume);
     if gm.mode == Some(1) {

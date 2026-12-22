@@ -288,7 +288,9 @@ pub(crate) fn build(app: &mut App) {
         .add_message::<GameMessage>()
         .add_message::<TimelineObjectMessage>()
         .add_message::<AiRespawnOnRaceline>()
-        .add_systems(Last, (install_physics, load_steps, mode_messages).chain())
+        // the shutdown goes first: a "continue event" writes InGameShutdown and starts the next race's load in the
+        // same frame, a shutdown after AiWorldInit killed the new race's world (no ai, player never moved)
+        .add_systems(Last, (install_physics, mode_messages, load_steps).chain())
         .add_systems(
             GameTick,
             (tweaks_out, send_walls, session_messages, crash_respawns, view_inputs, update, tweaks_in)
@@ -482,6 +484,7 @@ fn load_steps(
     for m in steps.read() {
         match m.step {
             ELoadStep::AiWorldInit => {
+                log::info!("AI: world init");
                 let Some(dir) = crate::game_dir() else {
                     log::error!("AI: no game directory");
                     continue;
@@ -780,6 +783,7 @@ fn mode_messages(mut msgs: MessageReader<GameModeMessage>, mut st: ResMut<AiStat
         if *m == GameModeMessage::InGameShutdown
             && let Some(w) = st.world.as_mut()
         {
+            log::info!("AI: world shutdown");
             w.shutdown();
             st.world = None;
         }
@@ -807,12 +811,26 @@ fn with_ctx(
     tft: &mut Option<ResMut<AiTftPlayer>>,
     f: impl FnOnce(&mut AiWorld, &mut AiContext, &mut dyn TftPlayer),
 ) {
-    let Some(p) = physics.as_deref_mut().filter(|p| p.0.ready()) else { return };
+    let diag = st.ticks % 96 == 1;
+    let Some(p) = physics.as_deref_mut().filter(|p| p.0.ready()) else {
+        if diag {
+            log::info!("AI: update skipped, physics not ready");
+        }
+        return;
+    };
     let s = &mut *st;
-    let Some(w) = s.world.as_mut() else { return };
+    let Some(w) = s.world.as_mut() else {
+        if diag {
+            log::info!("AI: update skipped, no world");
+        }
+        return;
+    };
     p.0.begin_access();
     // the original creates every race car before the ai's first update
     if !bind_race_cars(w, &mut *p.0, s.game.player_prestige, s.game.network) {
+        if diag {
+            log::info!("AI: update skipped, race cars not bound");
+        }
         return;
     }
     let mut null_host = NullHost;

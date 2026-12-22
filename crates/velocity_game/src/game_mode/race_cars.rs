@@ -854,6 +854,13 @@ pub fn car_audio_input(st: &PhysicsCarState, active: bool) -> CarAudioInput {
     }
 }
 
+/// OSDInGameScreen.cpp 0x000F99E0: the "/N" of the lap counter is `*(u8*)(current race + 0x14)` (`dword_6F9BE8`,
+/// the same race the ai reads), shown for every race type (no hiding: point-to-point / drag / knockout print
+/// their own value). The eventdef file's lap count only stands in when no event race is set.
+pub fn hud_laps(race_laps: Option<u8>, def_laps: Option<i32>) -> u32 {
+    race_laps.map(u32::from).unwrap_or_else(|| def_laps.map_or(0, |l| l.max(0) as u32 & 0xFF))
+}
+
 /// after the physics frame: car bridge, triggers, audio, timeline world and HUD from the cars' state
 #[allow(clippy::too_many_arguments)]
 fn car_outputs(
@@ -876,7 +883,7 @@ fn car_outputs(
     if statuses.0.len() != players {
         statuses.0.resize(players, RaceStatus::default());
     }
-    let laps = gm.event_def.as_ref().map(|e| e.num_laps.max(0) as u32).unwrap_or(0);
+    let laps = hud_laps(gm.current_event().and_then(|e| e.current_race()).map(|r| r.laps), gm.event_def.as_ref().map(|e| e.num_laps));
     let mut world = physics.as_deref().map(|p| p.lock());
     for (mut car, pc, st) in &mut q {
         car.active = world.as_ref().and_then(|w| w.as_ref()).is_some_and(|w| w.is_active(pc.id));
@@ -1358,6 +1365,18 @@ pub(crate) fn build(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_laps_follow_the_event_race() {
+        // lapped circuit with 2 laps, sprint / drag / knockout style races (1 or 0 laps): the race's own value
+        for race in [2u8, 1, 0, 5] {
+            assert_eq!(hud_laps(Some(race), Some(3)), race as u32);
+        }
+        // no event race: the eventdef's count; negative -> 0
+        assert_eq!(hud_laps(None, Some(3)), 3);
+        assert_eq!(hud_laps(None, Some(-1)), 0);
+        assert_eq!(hud_laps(None, None), 0);
+    }
 
     /// the player's LADown circuit grid slot at the eventdef height (~3 m above the collision, as the original
     /// spawns it): the car drops, settles and stays there

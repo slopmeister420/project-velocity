@@ -258,6 +258,75 @@ mod tests {
         }
     }
 
+    /// every race of every LA tier 0/1 career event resolves to a loadable race: eventdef + route (AISpline.spl).
+    /// Later tiers have shipped gaps (Tokyo ships 3 of its 17 races, LADown CIRCUIT 07/08/10 and SPRINT/RACE07 lack
+    /// data, `resolve_race_path` substitutes); entries not in TRACKS.INI (`race` None) are the original's warnings too.
+    #[test]
+    fn all_career_races_resolve() {
+        use crate::event_database::event_database_track_loading::CEventDatabase;
+        if visos::file::platform::try_game_dir().is_err() {
+            return;
+        }
+        let mut db = CEventDatabase::default();
+        db.build(&|_| true, &NoCareer);
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for e in &db.events {
+            let Some(rs) = e.races.as_ref() else { continue };
+            for (ro, round) in rs.rounds.iter().enumerate() {
+                for (ra, race) in round.races.iter().enumerate() {
+                    let Some(r) = race.race else { continue };
+                    let tp = db.tracks[db.races[r].track].path.clone();
+                    let rp = db.races[r].path.clone();
+                    let res = crate::game_data_loading::game_data_loading::resolve_race_path(&tp, &rp);
+                    let has = |f: &str| visos::file::platform::resolve(&format!("\\{tp}{res}{f}")).is_file();
+                    // shipped gaps in the later tiers (Tokyo, LADown CIRCUIT 07/08/10 have no AISpline.spl): LA tier 1 must be whole
+                    if e.area != 1 || e.tier > 1 {
+                        continue;
+                    }
+                    checked += 1;
+                    if !has("eventdef.txt") || !has("AISpline.spl") || res != rp {
+                        bad.push(format!("ev {:08X} r{ro}/{ra}: {tp}{rp} -> {res}", e.crc));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {checked} races do not resolve: {bad:?}", bad.len());
+    }
+
+    /// LA tier 1 "Event 04" (cup, two heats + final): the post race menu's "continue event" (GameManager 0x000BE540,
+    /// SetGameMode(1)) starts the event's next race, so the race selection must follow the event (it reloaded the
+    /// heat's folder with the final's cars before).
+    #[test]
+    fn cup_next_race_follows_the_event() {
+        use crate::event_database::event_database_track_loading::CEventDatabase;
+        use crate::game_mode::game_manager::GameManager;
+        use crate::game_mode::game_player::EventRef;
+        if visos::file::platform::try_game_dir().is_err() {
+            return;
+        }
+        let mut gm = GameManager::default();
+        gm.event_db.build(&|_| true, &NoCareer);
+        let i = gm.event_db.find_event(0x26D69277).unwrap();
+        gm.vars.event = Some(EventRef::Database(i));
+        let mut rand = CrtRand::default();
+        gm.event_db.events[i].reset(&mut rand);
+        gm.event_db.events[i].competitors.as_mut().unwrap()[0].human = 1;
+        assert!(crate::game_mode::career::start_current_event(&mut gm));
+        let db: CEventDatabase = std::mem::take(&mut gm.event_db);
+        gm.race = gm.jump.clone().execute(&db);
+        gm.event_db = db;
+        assert_eq!(gm.race.as_ref().unwrap().race_path, "CIRCUIT\\RACE01\\");
+        finish_race(&mut gm.event_db, i, &mut rand);
+        let mut msgs = Vec::new();
+        gm.mode = Some(3);
+        gm.end_of_game(false, &mut msgs);
+        let sel = gm.race.as_ref().unwrap();
+        assert_eq!((sel.track_path.as_str(), sel.race_path.as_str(), sel.race.as_str()), ("Tracks\\LADOWN\\", "CIRCUIT\\RACE03\\", "RACE03"));
+        let paths = crate::game_data_loading::game_data_loading::RacePaths::new(&sel.track_path, &sel.race_path);
+        assert!(visos::file::platform::resolve(&format!("{}AISpline.spl", paths.race_dir)).is_file());
+    }
+
     /// completing an event unlocks its dependants, also for the drag event (single race, the session runs three
     /// drag rounds, each calling RaceOver: the later calls hit the finished event and must neither panic nor undo it).
     #[test]

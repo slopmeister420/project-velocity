@@ -481,7 +481,7 @@ fn run(
     fe: Res<FrontendState>,
     mode: Res<State<EGameMode>>,
     session: Res<RaceSession>,
-    gm: Res<GameManager>,
+    mut gm: ResMut<GameManager>,
     objects: Option<Res<velocity_physics::plugin::PhysicsObjects>>,
     cars: Query<(&velocity_game::game_mode::race_cars::RaceCar, &velocity_physics::plugin::PhysicsCarState)>,
     mut exit: MessageWriter<AppExit>,
@@ -899,6 +899,16 @@ fn run(
             if cur == crc("HangoutScreen") && career_mode {
                 let name = if s.quit.is_some() { "5c_career_back" } else { "0f_hangout" };
                 shot(&mut commands, &mut s, name);
+            }
+        }
+        if c3 && cur == crc("HangoutScreen") {
+            career3::prep(&mut s.c3, &mut gm);
+            // SMOKE_C3_START=<event crc hex>: start that career event from the hangout at once
+            if let Some(ev) = std::env::var("SMOKE_C3_START").ok().and_then(|v| u32::from_str_radix(&v, 16).ok())
+                && s.c3.events == 0
+                && !std::mem::replace(&mut s.c3.started, true)
+            {
+                flow.write(velocity_game::GameFlowRequest::StartCareerEvent { event: ev });
             }
         }
         let ours = c3 && (post_race || career3::fe(&mut commands, &mut s, f, cur, ready, &gm));
